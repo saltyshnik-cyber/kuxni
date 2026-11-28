@@ -1,0 +1,6 @@
+<?php
+// Скопируйте в config.local.php, впишите значения и добавьте config.local.php в .gitignore.
+return [
+    'TELEGRAM_BOT_TOKEN' => '',
+    'TELEGRAM_CHAT_ID' => '',
+];
