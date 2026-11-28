@@ -21,6 +21,15 @@ const SETTINGS_FILE = DATA_DIR . '/settings.php';
 const TELEGRAM_BOT_TOKEN = '';
 const TELEGRAM_CHAT_ID   = '';
 
+/**
+ * SMTP для писем о заявках. Если в админке задан пароль, письма уходят через
+ * ssl://smtp.spaceweb.ru:465 с авторизацией (так Mail.ru их принимает),
+ * иначе используется обычная mail().
+ */
+const SMTP_HOST = 'smtp.spaceweb.ru';
+const SMTP_PORT = '465';
+const SMTP_PASS = '';
+
 /** .jfif — тот же JPEG, просто другое расширение. */
 const IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'jfif', 'png', 'webp'];
 
@@ -321,22 +330,206 @@ function mail_from_address(): string
     return 'no-reply@' . $host;
 }
 
-/**
- * Письмо о заявке. false — почта не настроена или mail() не смог отправить;
- * исключений не бросает, заявка к этому моменту уже сохранена в data/leads.json.
- */
-function send_lead_mail(array $lead): bool
+/** Параметры SMTP. Пустой пароль — SMTP выключен, письма идут через mail(). */
+function smtp_settings(): array
 {
-    $to = lead_recipient();
-    if ($to === '') {
-        error_log('Mebels.krd: адрес получателя заявок пуст или неверен — письмо не отправлено.');
+    $settings = app_settings();
 
-        return false;
+    $host = trim($settings['smtp_host']);
+    if ($host === '') {
+        $host = SMTP_HOST;
+    }
+    $port = (int)$settings['smtp_port'];
+    if ($port < 1 || $port > 65535) {
+        $port = 465;
     }
 
-    $from = mail_from_address();
-    $name = '=?UTF-8?B?' . base64_encode(MAIL_FROM_NAME) . '?=';
+    return [
+        'host' => $host,
+        'port' => $port,
+        'user' => trim($settings['mail_from']),
+        'pass' => $settings['smtp_pass'],
+        'from' => trim($settings['mail_from']),
+    ];
+}
 
+function smtp_configured(): bool
+{
+    $smtp = smtp_settings();
+
+    return $smtp['pass'] !== ''
+        && $smtp['user'] !== ''
+        && filter_var($smtp['user'], FILTER_VALIDATE_EMAIL) !== false;
+}
+
+/**
+ * Отправка через SMTP по сокету, без Composer-библиотек.
+ * SSL сразу для порта 465, STARTTLS — для 587.
+ *
+ * @param string[] $headers Заголовки письма вместе с Subject.
+ * @return array{ok: bool, error: string} error — понятный ответ сервера для админки.
+ */
+function smtp_send(string $to, array $headers, string $body): array
+{
+    $smtp = smtp_settings();
+
+    if ($smtp['pass'] === '' || $smtp['user'] === '') {
+        return ['ok' => false, 'error' => 'SMTP не настроен: нужны Email отправителя и пароль.'];
+    }
+    if (filter_var($smtp['user'], FILTER_VALIDATE_EMAIL) === false) {
+        return ['ok' => false, 'error' => 'Email отправителя для SMTP указан неверно.'];
+    }
+
+    $ssl     = $smtp['port'] === 465;
+    $remote  = ($ssl ? 'ssl://' : 'tcp://') . $smtp['host'] . ':' . $smtp['port'];
+    $context = stream_context_create([
+        'ssl' => [
+            'verify_peer'      => true,
+            'verify_peer_name' => true,
+            'SNI_enabled'      => true,
+        ],
+    ]);
+
+    $errno  = 0;
+    $errstr = '';
+    $socket = @stream_socket_client($remote, $errno, $errstr, 12, STREAM_CLIENT_CONNECT, $context);
+    if ($socket === false) {
+        return [
+            'ok'    => false,
+            'error' => 'Не удалось подключиться к ' . $remote . ': ' . ($errstr !== '' ? $errstr : 'код ' . $errno),
+        ];
+    }
+    stream_set_timeout($socket, 12);
+
+    $write = static function (string $line) use ($socket): void {
+        @fwrite($socket, $line . "\r\n");
+    };
+
+    $read = static function () use ($socket): array {
+        $code  = 0;
+        $lines = [];
+        while (($line = fgets($socket, 1024)) !== false) {
+            $line    = rtrim($line, "\r\n");
+            $lines[] = $line;
+            if (preg_match('/^(\d{3})([ -]?)/', $line, $match) === 1) {
+                $code = (int)$match[1];
+                if (($match[2] ?? '') !== '-') {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        return [
+            'code' => $code,
+            'text' => $lines === [] ? '(сервер не ответил)' : implode(' ', $lines),
+        ];
+    };
+
+    $fail = static function (string $message) use ($socket): array {
+        @fclose($socket);
+
+        return ['ok' => false, 'error' => $message];
+    };
+
+    $greeting = $read();
+    if ($greeting['code'] !== 220) {
+        return $fail('SMTP-сервер не поприветствовал: ' . $greeting['text']);
+    }
+
+    $hello = 'EHLO localhost';
+    $write($hello);
+    $response = $read();
+    if ($response['code'] !== 250) {
+        $write('HELO localhost');
+        $response = $read();
+        if ($response['code'] !== 250) {
+            return $fail('HELO отклонён: ' . $response['text']);
+        }
+    }
+
+    if (!$ssl && $smtp['port'] === 587) {
+        $write('STARTTLS');
+        $tls = $read();
+        if ($tls['code'] !== 220) {
+            return $fail('STARTTLS отклонён: ' . $tls['text']);
+        }
+        if (!@stream_socket_enable_crypto($socket, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) {
+            return $fail('Не удалось установить TLS после STARTTLS.');
+        }
+        $write($hello);
+        $response = $read();
+        if ($response['code'] !== 250) {
+            return $fail('EHLO после STARTTLS отклонён: ' . $response['text']);
+        }
+    }
+
+    // AUTH LOGIN, при отказе — AUTH PLAIN.
+    $write('AUTH LOGIN');
+    $auth = $read();
+
+    if ($auth['code'] === 334) {
+        $write(base64_encode($smtp['user']));
+        $login = $read();
+        if ($login['code'] !== 334) {
+            return $fail('Авторизация SMTP (логин): ' . $login['text']);
+        }
+        $write(base64_encode($smtp['pass']));
+        $password = $read();
+        if ($password['code'] !== 235) {
+            return $fail('Авторизация SMTP (пароль): ' . $password['text']);
+        }
+    } else {
+        $write('AUTH PLAIN ' . base64_encode("\0" . $smtp['user'] . "\0" . $smtp['pass']));
+        $plain = $read();
+        if ($plain['code'] !== 235) {
+            return $fail('Сервер не принял AUTH: ' . $plain['text']);
+        }
+    }
+
+    $write('MAIL FROM:<' . $smtp['from'] . '>');
+    $mailFrom = $read();
+    if ($mailFrom['code'] !== 250) {
+        return $fail('MAIL FROM отклонён: ' . $mailFrom['text']);
+    }
+
+    $write('RCPT TO:<' . $to . '>');
+    $rcpt = $read();
+    if ($rcpt['code'] !== 250 && $rcpt['code'] !== 251) {
+        return $fail('RCPT TO отклонён: ' . $rcpt['text']);
+    }
+
+    $write('DATA');
+    $data = $read();
+    if ($data['code'] !== 354) {
+        return $fail('DATA отклонён: ' . $data['text']);
+    }
+
+    $normalized = str_replace(["\r\n", "\r"], "\n", $body);
+    $normalized = str_replace("\n", "\r\n", $normalized);
+    $normalized = (string)preg_replace('/^\./m', '..', $normalized);
+
+    $write(implode("\r\n", $headers) . "\r\n\r\n" . $normalized . "\r\n.");
+    $sent = $read();
+    if ($sent['code'] !== 250) {
+        return $fail('Письмо не принято: ' . $sent['text']);
+    }
+
+    $write('QUIT');
+    $read();
+    @fclose($socket);
+
+    return ['ok' => true, 'error' => ''];
+}
+
+function lead_mail_subject(): string
+{
+    return '=?UTF-8?B?' . base64_encode('Заявка с сайта ' . SITE_NAME) . '?=';
+}
+
+function lead_mail_body(array $lead): string
+{
     $service = (string)($lead['service'] ?? '');
     $comment = (string)($lead['comment'] ?? '');
     $source  = (string)($lead['source'] ?? '');
@@ -351,27 +544,89 @@ function send_lead_mail(array $lead): bool
         $body .= 'Источник: ' . $source . "\n";
     }
 
-    $body .= 'Дата: ' . ($lead['created_at'] ?? date('Y-m-d H:i:s')) . "\n"
+    return $body
+        . 'Дата: ' . ($lead['created_at'] ?? date('Y-m-d H:i:s')) . "\n"
         . 'IP: ' . ($lead['ip'] ?? '—') . "\n";
+}
+
+/**
+ * @return string[]
+ */
+function lead_mail_headers(string $from, string $to, bool $withSubject): array
+{
+    $name   = '=?UTF-8?B?' . base64_encode(MAIL_FROM_NAME) . '?=';
+    $domain = strrchr($from, '@');
+    $domain = $domain !== false ? substr($domain, 1) : 'localhost';
 
     $headers = [
+        'Date: ' . date('r'),
+        'Message-ID: <' . bin2hex(random_bytes(8)) . '@' . $domain . '>',
+        'From: ' . $name . ' <' . $from . '>',
+        'To: <' . $to . '>',
+        'Reply-To: ' . $from,
         'MIME-Version: 1.0',
         'Content-Type: text/plain; charset=UTF-8',
         'Content-Transfer-Encoding: 8bit',
-        'From: ' . $name . ' <' . $from . '>',
-        'Reply-To: ' . $from,
         'X-Mailer: PHP/' . PHP_VERSION,
     ];
 
-    $subject = '=?UTF-8?B?' . base64_encode('Заявка с сайта ' . SITE_NAME) . '?=';
-
-    $sent = @mail($to, $subject, $body, implode("\r\n", $headers));
-
-    if (!$sent) {
-        error_log('Mebels.krd: mail() не отправил письмо о заявке ' . ($lead['id'] ?? '') . ' на ' . $to);
+    if ($withSubject) {
+        $headers[] = 'Subject: ' . lead_mail_subject();
     }
 
-    return $sent;
+    return $headers;
+}
+
+/**
+ * Письмо о заявке: SMTP при заданном пароле, иначе mail() с From и флагом -f.
+ * При сбое SMTP — фоллбэк на mail(), если он разрешён.
+ * Исключений не бросает: заявка к этому моменту уже сохранена в data/leads.json.
+ *
+ * @return array{ok: bool, transport: string, error: string, to: string}
+ */
+function send_lead_mail_detailed(array $lead, bool $allowFallback = true): array
+{
+    $to = lead_recipient();
+    if ($to === '') {
+        error_log('Mebels.krd: адрес получателя заявок пуст или неверен — письмо не отправлено.');
+
+        return ['ok' => false, 'transport' => 'none', 'error' => 'Адрес получателя не задан или неверен.', 'to' => ''];
+    }
+
+    $from      = mail_from_address();
+    $subject   = lead_mail_subject();
+    $body      = lead_mail_body($lead);
+    $smtpError = '';
+
+    if (smtp_configured()) {
+        $result = smtp_send($to, lead_mail_headers($from, $to, true), $body);
+        if ($result['ok']) {
+            return ['ok' => true, 'transport' => 'smtp', 'error' => '', 'to' => $to];
+        }
+
+        $smtpError = $result['error'];
+        error_log('Mebels.krd: SMTP не отправил письмо о заявке ' . ($lead['id'] ?? '') . ': ' . $smtpError);
+
+        if (!$allowFallback) {
+            return ['ok' => false, 'transport' => 'smtp', 'error' => $smtpError, 'to' => $to];
+        }
+    }
+
+    $sent = @mail($to, $subject, $body, implode("\r\n", lead_mail_headers($from, $to, false)), '-f' . $from);
+
+    if ($sent) {
+        return ['ok' => true, 'transport' => 'mail', 'error' => $smtpError, 'to' => $to];
+    }
+
+    $error = $smtpError !== '' ? $smtpError . ' | mail(): письмо не отправлено' : 'mail() не смог отправить письмо.';
+    error_log('Mebels.krd: ' . $error . ' (заявка ' . ($lead['id'] ?? '') . ', получатель ' . $to . ')');
+
+    return ['ok' => false, 'transport' => 'mail', 'error' => $error, 'to' => $to];
+}
+
+function send_lead_mail(array $lead): bool
+{
+    return send_lead_mail_detailed($lead)['ok'];
 }
 
 /* ---------- Настройки приложения (Telegram и почта) ---------- */
@@ -381,20 +636,26 @@ function send_lead_mail(array $lead): bool
  * приоритетнее констант в этом файле; пустое значение в файле отключает канал
  * (для почты пустой адрес означает «писать на ADMIN_EMAIL из config.php»).
  *
- * @return array{telegram_bot_token: string, telegram_chat_id: string, lead_email: string, mail_from: string}
+ * @return array{
+ *     telegram_bot_token: string, telegram_chat_id: string,
+ *     lead_email: string, mail_from: string,
+ *     smtp_host: string, smtp_port: string, smtp_pass: string
+ * }
  */
-function app_settings(): array
+function app_settings(bool $reload = false): array
 {
     static $settings = null;
-    if ($settings !== null) {
+    if ($settings !== null && !$reload) {
         return $settings;
     }
-
     $settings = [
         'telegram_bot_token' => trim((string)TELEGRAM_BOT_TOKEN),
         'telegram_chat_id'   => trim((string)TELEGRAM_CHAT_ID),
         'lead_email'         => trim((string)ADMIN_EMAIL),
         'mail_from'          => trim((string)MAIL_FROM),
+        'smtp_host'          => trim((string)SMTP_HOST),
+        'smtp_port'          => trim((string)SMTP_PORT),
+        'smtp_pass'          => trim((string)SMTP_PASS),
     ];
 
     if (!is_file(SETTINGS_FILE)) {
@@ -441,6 +702,9 @@ function save_app_settings(array $values): bool
         return false;
     }
     @chmod(SETTINGS_FILE, 0640);
+
+    // Сбрасываем кэш, чтобы flash-сообщение и проверки видели новые значения сразу.
+    app_settings(true);
 
     return true;
 }

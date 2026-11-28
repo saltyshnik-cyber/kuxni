@@ -166,24 +166,58 @@ if ($isAuthed && $_SERVER['REQUEST_METHOD'] === 'POST') {
             case 'save_mail':
                 $email = trim((string)($_POST['lead_email'] ?? ''));
                 $from  = trim((string)($_POST['mail_from'] ?? ''));
+                $host  = trim((string)($_POST['smtp_host'] ?? ''));
+                $port  = trim((string)($_POST['smtp_port'] ?? ''));
+                $clear = !empty($_POST['smtp_pass_clear']);
 
                 if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
                     flash('err', 'Адрес получателя заявок выглядит неправильно — проверьте написание.');
                     redirect('admin.php?tab=settings');
                 }
                 if ($from !== '' && filter_var($from, FILTER_VALIDATE_EMAIL) === false) {
-                    flash('err', 'Адрес отправителя выглядит неправильно — проверьте написание.');
+                    flash('err', 'Email отправителя выглядит неправильно — проверьте написание.');
                     redirect('admin.php?tab=settings');
                 }
-                if (!save_app_settings(['lead_email' => $email, 'mail_from' => $from])) {
+                if ($host !== '' && preg_match('/^[a-z0-9.-]+$/i', $host) !== 1) {
+                    flash('err', 'SMTP-сервер: укажите только домен, например smtp.spaceweb.ru.');
+                    redirect('admin.php?tab=settings');
+                }
+                if ($port !== '' && (preg_match('/^\d{1,5}$/', $port) !== 1 || (int)$port < 1 || (int)$port > 65535)) {
+                    flash('err', 'SMTP-порт должен быть числом от 1 до 65535 (обычно 465).');
+                    redirect('admin.php?tab=settings');
+                }
+
+                // Пустое поле пароля — оставляем сохранённый, галочка — стираем.
+                $savedPass = app_settings()['smtp_pass'];
+                $smtpPass  = $clear ? '' : (trim((string)($_POST['smtp_pass'] ?? '')) !== '' ? trim((string)$_POST['smtp_pass']) : $savedPass);
+
+                if ($smtpPass !== '' && $from === '') {
+                    flash('err', 'Для SMTP нужен Email отправителя — он же логин почты.');
+                    redirect('admin.php?tab=settings');
+                }
+
+                if (!save_app_settings([
+                    'lead_email' => $email,
+                    'mail_from'  => $from,
+                    'smtp_host'  => $host,
+                    'smtp_port'  => $port,
+                    'smtp_pass'  => $smtpPass,
+                ])) {
                     flash('err', 'Не удалось записать data/settings.php — проверьте права на папку data/.');
                     redirect('admin.php?tab=settings');
                 }
-                flash('ok', 'Почта для заявок сохранена: ' . lead_recipient() . '.');
+
+                if (smtp_configured()) {
+                    $savedSmtp = smtp_settings();
+                    flash('ok', 'Сохранено: письма пойдут через SMTP ' . $savedSmtp['host'] . ':' . $savedSmtp['port']
+                        . ' от ' . $savedSmtp['user'] . ' на ' . lead_recipient() . '.');
+                } else {
+                    flash('ok', 'Сохранено: письма пойдут через mail() на ' . lead_recipient() . '.');
+                }
                 redirect('admin.php?tab=settings');
 
             case 'test_mail':
-                $sent = send_lead_mail([
+                $result = send_lead_mail_detailed([
                     'id'         => 'test-' . bin2hex(random_bytes(3)),
                     'name'       => 'Проверка из админки',
                     'phone'      => '+7 (900) 000-00-00',
@@ -192,13 +226,17 @@ if ($isAuthed && $_SERVER['REQUEST_METHOD'] === 'POST') {
                     'source'     => 'admin.php',
                     'ip'         => (string)($_SERVER['REMOTE_ADDR'] ?? ''),
                     'created_at' => date('Y-m-d H:i:s'),
-                ]);
-                flash(
-                    $sent ? 'ok' : 'err',
-                    $sent
-                        ? 'Тестовое письмо отправлено на ' . lead_recipient() . '. Проверьте ящик и папку «Спам».'
-                        : 'Не удалось отправить письмо. Проверьте адрес получателя и что почта на хостинге включена.'
-                );
+                ], false);
+
+                if ($result['ok']) {
+                    $smtp = smtp_settings();
+                    $how  = $result['transport'] === 'smtp'
+                        ? 'через SMTP ' . $smtp['host'] . ':' . $smtp['port']
+                        : 'через mail()';
+                    flash('ok', 'Письмо отправлено ' . $how . ' на ' . $result['to'] . '. Проверьте ящик и папку «Спам».');
+                } else {
+                    flash('err', 'Не удалось отправить. Ответ сервера: ' . mb_substr($result['error'], 0, 300));
+                }
                 redirect('admin.php?tab=settings');
 
             case 'save_photos':
@@ -650,26 +688,51 @@ html,body{max-width:100%;overflow-x:hidden}
   $tgConfigured  = $savedSettings['telegram_bot_token'] !== '' && $savedSettings['telegram_chat_id'] !== '';
   $mailTo        = lead_recipient();
   $mailFrom      = mail_from_address();
+  $smtpOn        = smtp_configured();
+  $smtp          = smtp_settings();
   ?>
   <form class="panel" method="post" action="admin.php">
     <input type="hidden" name="action" value="save_mail">
     <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
     <input type="hidden" name="tab" value="settings">
     <h2>Почта для заявок</h2>
-    <p class="muted" style="margin-bottom:16px">На этот адрес уходит письмо при каждой новой заявке с сайта. Заявка при этом всегда сохраняется в <code>data/leads.json</code>, даже если письмо не отправилось.</p>
+    <p class="muted" style="margin-bottom:16px">Письмо о каждой заявке уходит на адрес получателя. Заявка при этом всегда сохраняется в <code>data/leads.json</code>, даже если письмо не отправилось.</p>
     <div class="grid">
       <label class="field"><span>Email получателя <i>куда присылать заявки</i></span>
         <input type="email" name="lead_email" value="<?= e($savedSettings['lead_email']) ?>" placeholder="<?= e(ADMIN_EMAIL) ?>" autocomplete="off" spellcheck="false">
       </label>
-      <label class="field"><span>Email отправителя <i>необязательно</i></span>
-        <input type="email" name="mail_from" value="<?= e($savedSettings['mail_from']) ?>" placeholder="<?= e($mailFrom) ?>" autocomplete="off" spellcheck="false">
+      <label class="field"><span>Email отправителя <i>он же логин почты</i></span>
+        <input type="email" name="mail_from" value="<?= e($savedSettings['mail_from']) ?>" placeholder="info@ваш-домен.ru" autocomplete="off" spellcheck="false">
       </label>
     </div>
+
+    <h2 style="margin-top:24px">Отправка через SMTP</h2>
+    <p class="muted" style="margin-bottom:14px">С паролем почты письма уходят с авторизацией — Mail.ru такие принимает. Без пароля работает обычная <code>mail()</code>, которую Mail.ru часто блокирует.</p>
+    <div class="grid">
+      <label class="field"><span>SMTP-сервер</span>
+        <input type="text" name="smtp_host" value="<?= e($savedSettings['smtp_host']) ?>" placeholder="<?= e(SMTP_HOST) ?>" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field"><span>SMTP-порт <i>465 — SSL, 587 — STARTTLS</i></span>
+        <input type="text" name="smtp_port" value="<?= e($savedSettings['smtp_port']) ?>" placeholder="<?= e(SMTP_PORT) ?>" inputmode="numeric" autocomplete="off">
+      </label>
+      <label class="field wide"><span>Пароль от почты отправителя <i>если включена двухфакторка — пароль приложения</i></span>
+        <input type="password" name="smtp_pass" value="" placeholder="<?= $savedSettings['smtp_pass'] !== '' ? '•••••••• сохранён — оставьте пусто, чтобы не менять' : 'пароль не задан' ?>" autocomplete="new-password">
+      </label>
+    </div>
+    <?php if ($savedSettings['smtp_pass'] !== ''): ?>
+    <label class="muted" style="display:flex;gap:8px;align-items:center;margin-top:12px">
+      <input type="checkbox" name="smtp_pass_clear" value="1"> Удалить пароль (отправлять через mail())
+    </label>
+    <?php endif; ?>
     <p class="muted" style="margin-top:12px">
-      Статус: <b style="color:<?= $mailTo !== '' ? 'var(--ok)' : 'var(--err)' ?>"><?= $mailTo !== '' ? 'настроено' : 'адрес не задан' ?></b>.
-      Сейчас письма уходят на <b><?= e($mailTo !== '' ? $mailTo : '—') ?></b> с адреса <code><?= e($mailFrom) ?></code>.
-      Пустое поле получателя — используется <code>ADMIN_EMAIL</code> из <code>config.php</code>.
-      Отправитель должен быть на вашем домене, иначе письма чаще попадают в спам.
+      Отправка: <b style="color:<?= $smtpOn ? 'var(--ok)' : 'var(--muted)' ?>"><?= $smtpOn ? 'SMTP с авторизацией' : 'mail() — без SMTP' ?></b>.
+      Получатель: <b><?= e($mailTo !== '' ? $mailTo : '—') ?></b>.
+      Отправитель: <code><?= e($mailFrom) ?></code>.
+      <?php if ($smtpOn): ?>
+        Сервер: <code><?= e(($smtp['port'] === 465 ? 'ssl://' : '') . $smtp['host'] . ':' . $smtp['port']) ?></code>, логин <code><?= e($smtp['user']) ?></code>.
+      <?php else: ?>
+        Задайте Email отправителя и пароль, чтобы Mail.ru не отбрасывал письма.
+      <?php endif; ?>
     </p>
     <div style="margin-top:16px"><button class="btn" type="submit">Сохранить почту</button></div>
   </form>
@@ -679,7 +742,7 @@ html,body{max-width:100%;overflow-x:hidden}
     <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
     <input type="hidden" name="tab" value="settings">
     <h2>Проверка почты</h2>
-    <p class="muted" style="margin-bottom:14px">Отправит тестовое письмо на <b><?= e($mailTo !== '' ? $mailTo : '—') ?></b>. В заявки оно не попадает. Если письма нет — проверьте папку «Спам» и настройки почты в панели хостинга.</p>
+    <p class="muted" style="margin-bottom:14px">Отправит тестовое письмо на <b><?= e($mailTo !== '' ? $mailTo : '—') ?></b> текущим способом<?= $smtpOn ? ' (SMTP)' : ' (mail())' ?>. Если не получится — покажет ответ SMTP-сервера. В заявки письмо не попадает.</p>
     <button class="btn ghost" type="submit"<?= $mailTo !== '' ? '' : ' disabled' ?>>Отправить тестовое письмо</button>
   </form>
 
