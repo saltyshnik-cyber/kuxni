@@ -1,0 +1,5 @@
+# Локальные секреты и живые данные — не коммитим
+config.local.php
+data/settings.php
+data/leads.json
+*.log

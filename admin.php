@@ -37,9 +37,10 @@ const LIST_FIELDS = [
 const PLAIN_FIELDS = ['about.body', 'form.services'];
 
 const TABS = [
-    'leads'   => 'Заявки',
-    'content' => 'Тексты и контакты',
-    'photos'  => 'Фотографии',
+    'leads'    => 'Заявки',
+    'content'  => 'Тексты и контакты',
+    'photos'   => 'Фотографии',
+    'settings' => 'Настройки',
 ];
 
 function field_name(string $path): string
@@ -121,9 +122,46 @@ if ($isAuthed && $_SERVER['REQUEST_METHOD'] === 'POST') {
                     set_path($data, $path, lines_to_items($value, $keys));
                 }
 
-                flash(save_content($data) ? 'ok' : 'err',
-                    save_content($data) ? 'Тексты сохранены.' : 'Не удалось записать data/content.json');
+                $saved = save_content($data);
+                flash($saved ? 'ok' : 'err', $saved ? 'Тексты сохранены.' : 'Не удалось записать data/content.json');
                 redirect('admin.php?tab=content');
+
+            case 'save_settings':
+                $token = trim((string)($_POST['telegram_bot_token'] ?? ''));
+                $chat  = trim((string)($_POST['telegram_chat_id'] ?? ''));
+
+                if ($token !== '' && !preg_match('/^\d{5,}:[A-Za-z0-9_-]{20,}$/', $token)) {
+                    flash('err', 'Токен выглядит неправильно: нужен вид 123456789:AAH…');
+                    redirect('admin.php?tab=settings');
+                }
+                if ($chat !== '' && !preg_match('/^-?\d{5,20}$|^@[A-Za-z0-9_]{4,32}$/', $chat)) {
+                    flash('err', 'chat_id — это число (например -1001234567890) или @username канала.');
+                    redirect('admin.php?tab=settings');
+                }
+                if (!save_app_settings(['telegram_bot_token' => $token, 'telegram_chat_id' => $chat])) {
+                    flash('err', 'Не удалось записать data/settings.php — проверьте права на папку data/.');
+                    redirect('admin.php?tab=settings');
+                }
+                flash('ok', 'Настройки сохранены.');
+                redirect('admin.php?tab=settings');
+
+            case 'test_telegram':
+                $sent = send_lead_telegram([
+                    'id'         => 'test-' . bin2hex(random_bytes(3)),
+                    'name'       => 'Проверка из админки',
+                    'phone'      => '+7 (900) 000-00-00',
+                    'service'    => 'Тестовое сообщение',
+                    'comment'    => 'Если вы видите это сообщение — уведомления о заявках работают.',
+                    'ip'         => (string)($_SERVER['REMOTE_ADDR'] ?? ''),
+                    'created_at' => date('Y-m-d H:i:s'),
+                ]);
+                flash(
+                    $sent ? 'ok' : 'err',
+                    $sent
+                        ? 'Тестовое сообщение отправлено в Telegram.'
+                        : 'Не удалось отправить: проверьте токен, chat_id и что бот не заблокирован.'
+                );
+                redirect('admin.php?tab=settings');
 
             case 'save_photos':
                 // Оставлено для совместимости со старыми формами; новая админка использует replace_photo.
@@ -566,6 +604,42 @@ html,body{max-width:100%;overflow-x:hidden}
     </fieldset>
 
     <button class="btn" type="submit">Сохранить тексты</button>
+  </form>
+
+<?php elseif ($tab === 'settings'): ?>
+  <?php
+  $savedSettings = app_settings();
+  $tgConfigured  = $savedSettings['telegram_bot_token'] !== '' && $savedSettings['telegram_chat_id'] !== '';
+  ?>
+  <form class="panel" method="post" action="admin.php">
+    <input type="hidden" name="action" value="save_settings">
+    <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
+    <input type="hidden" name="tab" value="settings">
+    <h2>Telegram-уведомления</h2>
+    <p class="muted" style="margin-bottom:16px">Заявки всегда сохраняются в <code>data/leads.json</code>. Здесь можно включить дублирование в Telegram — оно приходит мгновенно и не зависит от почты.</p>
+    <div class="grid">
+      <label class="field"><span>Токен бота <i>его выдаёт @BotFather</i></span>
+        <input type="text" name="telegram_bot_token" value="<?= e($savedSettings['telegram_bot_token']) ?>" placeholder="123456789:AAH…" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field"><span>chat_id <i>ваш ID или -100… для канала</i></span>
+        <input type="text" name="telegram_chat_id" value="<?= e($savedSettings['telegram_chat_id']) ?>" placeholder="123456789 или -1001234567890" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+    <p class="muted" style="margin-top:12px">
+      Статус: <b style="color:<?= $tgConfigured ? 'var(--ok)' : 'var(--muted)' ?>"><?= $tgConfigured ? 'настроено' : 'не настроено' ?></b>.
+      Чтобы бот мог писать вам, сначала отправьте ему любое сообщение в Telegram (для канала — добавьте бота администратором).
+      Свой chat_id можно узнать у бота <code>@userinfobot</code>.
+    </p>
+    <div style="margin-top:16px"><button class="btn" type="submit">Сохранить настройки</button></div>
+  </form>
+
+  <form class="panel" method="post" action="admin.php">
+    <input type="hidden" name="action" value="test_telegram">
+    <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
+    <input type="hidden" name="tab" value="settings">
+    <h2>Проверка связи</h2>
+    <p class="muted" style="margin-bottom:14px">Отправит одно тестовое сообщение с сохранёнными токеном и chat_id. В заявки оно не попадает.</p>
+    <button class="btn ghost" type="submit"<?= $tgConfigured ? '' : ' disabled' ?>>Отправить тестовое сообщение</button>
   </form>
 
 <?php else: ?>

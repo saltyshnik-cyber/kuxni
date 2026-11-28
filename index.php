@@ -314,7 +314,7 @@ body{background-image:repeating-linear-gradient(90deg,rgba(255,255,255,.04) 0 1p
   <div class="eyebrow">Заявка</div>
   <h2 class="h2">Рассчитать<em>стоимость</em></h2>
   <p class="lead">Оставьте имя и телефон — Ксения перезвонит, задаст пару вопросов и пришлёт расчёт. Без навязчивых звонков.</p>
-  <form class="form js-lead" method="post" action="api/submit.php" novalidate>
+  <form class="form js-lead" id="leadForm" method="post" action="api/submit.php" novalidate>
     <?php $formFields(); ?>
   </form>
 </div></section>
@@ -343,4 +343,87 @@ body{background-image:repeating-linear-gradient(90deg,rgba(255,255,255,.04) 0 1p
 
 <div class="dock">
   <button class="btn btn-oak" type="button" data-modal-open onclick="return openLead();">Рассчитать стоимость</button>
-  <a class="ico btn" href="tel:
+  <a class="ico btn" href="tel:+79180892254" aria-label="Позвонить"><?= $phoneBtn ?></a>
+  <a class="ico btn" href="<?= e($tgLink) ?>" target="_blank" rel="noopener" aria-label="Telegram"><?= $tgBtn ?></a>
+</div>
+
+<div class="modal" id="leadModal" aria-hidden="true">
+  <div class="box" role="dialog" aria-modal="true" aria-labelledby="leadModalTitle">
+    <button class="x" type="button" onclick="return closeLead();" aria-label="Закрыть">&times;</button>
+    <h3 id="leadModalTitle">Рассчитать стоимость</h3>
+    <p class="sub">Оставьте имя и телефон — Ксения перезвонит, задаст пару вопросов и пришлёт расчёт.</p>
+    <form class="form js-lead" id="leadModalForm" method="post" action="api/submit.php" novalidate>
+      <?php $formFields(); ?>
+    </form>
+  </div>
+</div>
+
+<script src="assets/lead-form.js" defer></script>
+<script>
+(function () {
+  var modal = document.getElementById('leadModal');
+  var menu = document.getElementById('menu');
+  var hdr = document.getElementById('hdr');
+
+  function syncModalA11y() {
+    if (modal) modal.setAttribute('aria-hidden', modal.classList.contains('open') ? 'false' : 'true');
+  }
+
+  // Меню в шапке
+  document.addEventListener('click', function (event) {
+    if (!event.target.closest) return;
+
+    if (event.target.closest('[data-menu-open]')) {
+      menu.classList.add('open');
+      document.body.style.overflow = 'hidden';
+      return;
+    }
+
+    var closer = event.target.closest('[data-menu-close]');
+    if (closer) {
+      menu.classList.remove('open');
+      document.body.style.overflow = '';
+      return;
+    }
+
+    if (menu && menu.classList.contains('open') && event.target.closest('#menu a[href^="#"]')) {
+      menu.classList.remove('open');
+      document.body.style.overflow = '';
+    }
+
+    syncModalA11y();
+  });
+
+  // Закрытие модалки по фону
+  if (modal) {
+    modal.addEventListener('click', function (event) {
+      if (event.target === modal) window.closeLead();
+      syncModalA11y();
+    });
+  }
+
+  // Escape закрывает меню и модалку
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape') return;
+    if (menu && menu.classList.contains('open')) {
+      menu.classList.remove('open');
+      document.body.style.overflow = '';
+    }
+    if (modal && modal.classList.contains('open')) {
+      window.closeLead();
+      syncModalA11y();
+    }
+  });
+
+  // Тень у шапки при прокрутке
+  if (hdr) {
+    var onScroll = function () {
+      hdr.classList.toggle('scrolled', window.scrollY > 20);
+    };
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+  }
+})();
+</script>
+</body>
+</html>

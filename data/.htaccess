@@ -1,3 +1,9 @@
-<Files "leads.json">
+# Служебная папка админки: заявки, настройки, контент читаются только PHP.
+# Прямой доступ из браузера закрыт целиком — здесь может лежать токен бота.
+<IfModule mod_authz_core.c>
     Require all denied
-</Files>
+</IfModule>
+<IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+</IfModule>

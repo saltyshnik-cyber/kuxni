@@ -306,13 +306,16 @@ function send_lead_mail(array $lead): bool
 {
     $from = mail_from_address();
 
+    $service = (string)($lead['service'] ?? '');
+    $comment = (string)($lead['comment'] ?? '');
+
     $body = "Новая заявка с сайта\n\n"
-        . 'Имя: ' . $lead['name'] . "\n"
-        . 'Телефон: ' . $lead['phone'] . "\n"
-        . 'Услуга: ' . ($lead['service'] !== '' ? $lead['service'] : '—') . "\n"
-        . 'Комментарий: ' . ($lead['comment'] !== '' ? $lead['comment'] : '—') . "\n"
-        . 'Дата: ' . $lead['created_at'] . "\n"
-        . 'IP: ' . $lead['ip'] . "\n";
+        . 'Имя: ' . ($lead['name'] ?? '—') . "\n"
+        . 'Телефон: ' . ($lead['phone'] ?? '—') . "\n"
+        . 'Услуга: ' . ($service !== '' ? $service : '—') . "\n"
+        . 'Комментарий: ' . ($comment !== '' ? $comment : '—') . "\n"
+        . 'Дата: ' . ($lead['created_at'] ?? date('Y-m-d H:i:s')) . "\n"
+        . 'IP: ' . ($lead['ip'] ?? '—') . "\n";
 
     $headers = [
         'MIME-Version: 1.0',
@@ -326,6 +329,191 @@ function send_lead_mail(array $lead): bool
     $subject = '=?UTF-8?B?' . base64_encode('Заявка с сайта ' . SITE_NAME) . '?=';
 
     return @mail(ADMIN_EMAIL, $subject, $body, implode("\r\n", $headers));
+}
+
+/* ---------- Настройки приложения (Telegram) ---------- */
+
+/**
+ * Токен бота и chat_id. Значения из data/settings.php (вкладка «Настройки»)
+ * приоритетнее констант в этом файле; пустое значение в файле отключает канал.
+ *
+ * @return array{telegram_bot_token: string, telegram_chat_id: string}
+ */
+function app_settings(): array
+{
+    static $settings = null;
+    if ($settings !== null) {
+        return $settings;
+    }
+
+    $settings = [
+        'telegram_bot_token' => trim((string)TELEGRAM_BOT_TOKEN),
+        'telegram_chat_id'   => trim((string)TELEGRAM_CHAT_ID),
+    ];
+
+    if (!is_file(SETTINGS_FILE)) {
+        return $settings;
+    }
+
+    $saved = @include SETTINGS_FILE;
+    if (!is_array($saved)) {
+        error_log('Mebels.krd: data/settings.php не вернул массив — использую константы config.php.');
+
+        return $settings;
+    }
+
+    foreach (array_keys($settings) as $key) {
+        if (array_key_exists($key, $saved)) {
+            $settings[$key] = trim((string)$saved[$key]);
+        }
+    }
+
+    return $settings;
+}
+
+/** Записывает data/settings.php как PHP-файл, возвращающий массив. */
+function save_app_settings(array $values): bool
+{
+    ensure_data_dir();
+
+    $settings = app_settings();
+    foreach (array_keys($settings) as $key) {
+        if (array_key_exists($key, $values)) {
+            $settings[$key] = trim((string)$values[$key]);
+        }
+    }
+
+    $php = "<?php\n"
+        . "// Сгенерировано админкой " . date('Y-m-d H:i:s') . ". Файл не для публикации.\n"
+        . "return [\n";
+    foreach ($settings as $key => $value) {
+        $php .= '    ' . var_export($key, true) . ' => ' . var_export($value, true) . ",\n";
+    }
+    $php .= "];\n";
+
+    if (@file_put_contents(SETTINGS_FILE, $php, LOCK_EX) === false) {
+        return false;
+    }
+    @chmod(SETTINGS_FILE, 0640);
+
+    return true;
+}
+
+/** Отправка текста в чат через Bot API. false — не настроено, сеть или API не ответили ok. */
+function telegram_send_message(string $token, string $chatId, string $text): bool
+{
+    $token  = trim($token);
+    $chatId = trim($chatId);
+
+    if ($chatId === '' || !preg_match('/^\d{5,}:[A-Za-z0-9_-]{20,}$/', $token)) {
+        error_log('Mebels.krd: Telegram-токен или chat_id пустые либо неверного формата.');
+
+        return false;
+    }
+
+    $url  = 'https://api.telegram.org/bot' . $token . '/sendMessage';
+    $body = http_build_query([
+        'chat_id'                  => $chatId,
+        'text'                     => $text,
+        'parse_mode'               => 'HTML',
+        'disable_web_page_preview' => 'true',
+    ]);
+
+    if (function_exists('curl_init')) {
+        $handle = curl_init($url);
+        if ($handle === false) {
+            return false;
+        }
+        curl_setopt_array($handle, [
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => $body,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT        => 8,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/x-www-form-urlencoded'],
+        ]);
+        $response = (string)curl_exec($handle);
+        $status   = (int)curl_getinfo($handle, CURLINFO_HTTP_CODE);
+        $error    = (string)curl_error($handle);
+        if (PHP_VERSION_ID < 80000) {
+            curl_close($handle);
+        }
+        if ($status !== 200) {
+            error_log('Mebels.krd: Telegram HTTP ' . $status . ' — ' . ($error !== '' ? $error : mb_substr($response, 0, 300)));
+
+            return false;
+        }
+    } else {
+        $context = stream_context_create([
+            'http' => [
+                'method'        => 'POST',
+                'header'        => "Content-Type: application/x-www-form-urlencoded\r\n",
+                'content'       => $body,
+                'timeout'       => 8,
+                'ignore_errors' => true,
+            ],
+        ]);
+        $response = @file_get_contents($url, false, $context);
+        if ($response === false) {
+            error_log('Mebels.krd: Telegram недоступен (нет curl и file_get_contents не смог).');
+
+            return false;
+        }
+    }
+
+    $decoded = json_decode((string)$response, true);
+    if (!is_array($decoded) || ($decoded['ok'] ?? false) !== true) {
+        error_log('Mebels.krd: Telegram ответил ошибкой — ' . mb_substr((string)$response, 0, 300));
+
+        return false;
+    }
+
+    return true;
+}
+
+/** Уведомление о заявке в Telegram. Никогда не бросает исключений. */
+function send_lead_telegram(array $lead): bool
+{
+    $settings = app_settings();
+    $token    = $settings['telegram_bot_token'];
+    $chatId   = $settings['telegram_chat_id'];
+
+    if ($token === '' || $chatId === '') {
+        error_log('Mebels.krd: Telegram не настроен — заполните вкладку «Настройки» в админке.');
+
+        return false;
+    }
+
+    $lines = [
+        '<b>Новая заявка с сайта ' . e(SITE_NAME) . '</b>',
+        'Имя: ' . e((string)($lead['name'] ?? '—')),
+        'Телефон: ' . e((string)($lead['phone'] ?? '—')),
+    ];
+
+    $service = (string)($lead['service'] ?? '');
+    if ($service !== '') {
+        $lines[] = 'Услуга: ' . e($service);
+    }
+
+    $comment = (string)($lead['comment'] ?? '');
+    if ($comment !== '') {
+        $lines[] = 'Комментарий: ' . e($comment);
+    }
+
+    $lines[] = 'Дата: ' . e((string)($lead['created_at'] ?? date('Y-m-d H:i:s')));
+
+    $ip = (string)($lead['ip'] ?? '');
+    if ($ip !== '') {
+        $lines[] = 'IP: ' . e($ip);
+    }
+
+    try {
+        return telegram_send_message($token, $chatId, implode("\n", $lines));
+    } catch (Throwable $exception) {
+        error_log('Mebels.krd: сбой отправки в Telegram — ' . $exception->getMessage());
+
+        return false;
+    }
 }
 
 /* ---------- Фотографии ---------- */
