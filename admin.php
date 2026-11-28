@@ -163,6 +163,44 @@ if ($isAuthed && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 );
                 redirect('admin.php?tab=settings');
 
+            case 'save_mail':
+                $email = trim((string)($_POST['lead_email'] ?? ''));
+                $from  = trim((string)($_POST['mail_from'] ?? ''));
+
+                if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+                    flash('err', 'Адрес получателя заявок выглядит неправильно — проверьте написание.');
+                    redirect('admin.php?tab=settings');
+                }
+                if ($from !== '' && filter_var($from, FILTER_VALIDATE_EMAIL) === false) {
+                    flash('err', 'Адрес отправителя выглядит неправильно — проверьте написание.');
+                    redirect('admin.php?tab=settings');
+                }
+                if (!save_app_settings(['lead_email' => $email, 'mail_from' => $from])) {
+                    flash('err', 'Не удалось записать data/settings.php — проверьте права на папку data/.');
+                    redirect('admin.php?tab=settings');
+                }
+                flash('ok', 'Почта для заявок сохранена: ' . lead_recipient() . '.');
+                redirect('admin.php?tab=settings');
+
+            case 'test_mail':
+                $sent = send_lead_mail([
+                    'id'         => 'test-' . bin2hex(random_bytes(3)),
+                    'name'       => 'Проверка из админки',
+                    'phone'      => '+7 (900) 000-00-00',
+                    'service'    => 'Тестовое письмо',
+                    'comment'    => 'Если вы видите это письмо — уведомления о заявках работают.',
+                    'source'     => 'admin.php',
+                    'ip'         => (string)($_SERVER['REMOTE_ADDR'] ?? ''),
+                    'created_at' => date('Y-m-d H:i:s'),
+                ]);
+                flash(
+                    $sent ? 'ok' : 'err',
+                    $sent
+                        ? 'Тестовое письмо отправлено на ' . lead_recipient() . '. Проверьте ящик и папку «Спам».'
+                        : 'Не удалось отправить письмо. Проверьте адрес получателя и что почта на хостинге включена.'
+                );
+                redirect('admin.php?tab=settings');
+
             case 'save_photos':
                 // Оставлено для совместимости со старыми формами; новая админка использует replace_photo.
                 redirect('admin.php?tab=photos');
@@ -314,7 +352,7 @@ input,select,textarea,button{font:inherit;color:inherit}
 .badge.new{background:rgba(207,154,98,.22);color:var(--oak-hi)}
 .badge.inwork{background:rgba(124,163,227,.2);color:#A9C7F5}
 .badge.done{background:rgba(124,227,139,.18);color:var(--ok)}
-select,input[type=text],input[type=password],textarea{width:100%;padding:11px 13px;border-radius:11px;border:1px solid var(--line);background:#141A16;font-size:14.5px}
+select,input[type=text],input[type=password],input[type=email],textarea{width:100%;padding:11px 13px;border-radius:11px;border:1px solid var(--line);background:#141A16;font-size:14.5px}
 textarea{resize:vertical;line-height:1.5}
 select:focus,input:focus,textarea:focus{outline:none;border-color:var(--oak)}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px;padding:0 18px;border:0;border-radius:999px;background:linear-gradient(135deg,var(--oak-hi),var(--oak));color:#1B1209;font-weight:700;font-size:14px;cursor:pointer}
@@ -610,13 +648,47 @@ html,body{max-width:100%;overflow-x:hidden}
   <?php
   $savedSettings = app_settings();
   $tgConfigured  = $savedSettings['telegram_bot_token'] !== '' && $savedSettings['telegram_chat_id'] !== '';
+  $mailTo        = lead_recipient();
+  $mailFrom      = mail_from_address();
   ?>
+  <form class="panel" method="post" action="admin.php">
+    <input type="hidden" name="action" value="save_mail">
+    <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
+    <input type="hidden" name="tab" value="settings">
+    <h2>Почта для заявок</h2>
+    <p class="muted" style="margin-bottom:16px">На этот адрес уходит письмо при каждой новой заявке с сайта. Заявка при этом всегда сохраняется в <code>data/leads.json</code>, даже если письмо не отправилось.</p>
+    <div class="grid">
+      <label class="field"><span>Email получателя <i>куда присылать заявки</i></span>
+        <input type="email" name="lead_email" value="<?= e($savedSettings['lead_email']) ?>" placeholder="<?= e(ADMIN_EMAIL) ?>" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field"><span>Email отправителя <i>необязательно</i></span>
+        <input type="email" name="mail_from" value="<?= e($savedSettings['mail_from']) ?>" placeholder="<?= e($mailFrom) ?>" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+    <p class="muted" style="margin-top:12px">
+      Статус: <b style="color:<?= $mailTo !== '' ? 'var(--ok)' : 'var(--err)' ?>"><?= $mailTo !== '' ? 'настроено' : 'адрес не задан' ?></b>.
+      Сейчас письма уходят на <b><?= e($mailTo !== '' ? $mailTo : '—') ?></b> с адреса <code><?= e($mailFrom) ?></code>.
+      Пустое поле получателя — используется <code>ADMIN_EMAIL</code> из <code>config.php</code>.
+      Отправитель должен быть на вашем домене, иначе письма чаще попадают в спам.
+    </p>
+    <div style="margin-top:16px"><button class="btn" type="submit">Сохранить почту</button></div>
+  </form>
+
+  <form class="panel" method="post" action="admin.php">
+    <input type="hidden" name="action" value="test_mail">
+    <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
+    <input type="hidden" name="tab" value="settings">
+    <h2>Проверка почты</h2>
+    <p class="muted" style="margin-bottom:14px">Отправит тестовое письмо на <b><?= e($mailTo !== '' ? $mailTo : '—') ?></b>. В заявки оно не попадает. Если письма нет — проверьте папку «Спам» и настройки почты в панели хостинга.</p>
+    <button class="btn ghost" type="submit"<?= $mailTo !== '' ? '' : ' disabled' ?>>Отправить тестовое письмо</button>
+  </form>
+
   <form class="panel" method="post" action="admin.php">
     <input type="hidden" name="action" value="save_settings">
     <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
     <input type="hidden" name="tab" value="settings">
     <h2>Telegram-уведомления</h2>
-    <p class="muted" style="margin-bottom:16px">Заявки всегда сохраняются в <code>data/leads.json</code>. Здесь можно включить дублирование в Telegram — оно приходит мгновенно и не зависит от почты.</p>
+    <p class="muted" style="margin-bottom:16px">Дублирование заявок в Telegram — приходит мгновенно и не зависит от почты. Можно включить вместе с письмом или вместо него.</p>
     <div class="grid">
       <label class="field"><span>Токен бота <i>его выдаёт @BotFather</i></span>
         <input type="text" name="telegram_bot_token" value="<?= e($savedSettings['telegram_bot_token']) ?>" placeholder="123456789:AAH…" autocomplete="off" spellcheck="false">

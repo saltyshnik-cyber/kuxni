@@ -291,53 +291,97 @@ function leads_from_ip(string $ip, int $seconds = 3600): int
     return $count;
 }
 
+/** Кому слать заявки: адрес из «Настроек», иначе ADMIN_EMAIL. '' — адрес не задан или неверен. */
+function lead_recipient(): string
+{
+    $email = trim(app_settings()['lead_email']);
+    if ($email === '') {
+        $email = trim((string)ADMIN_EMAIL);
+    }
+
+    return filter_var($email, FILTER_VALIDATE_EMAIL) !== false ? $email : '';
+}
+
 function mail_from_address(): string
 {
-    if (MAIL_FROM !== '') {
+    $settings = app_settings();
+
+    if ($settings['mail_from'] !== '' && filter_var($settings['mail_from'], FILTER_VALIDATE_EMAIL) !== false) {
+        return $settings['mail_from'];
+    }
+    if (MAIL_FROM !== '' && filter_var(MAIL_FROM, FILTER_VALIDATE_EMAIL) !== false) {
         return MAIL_FROM;
     }
 
-    $host = (string)($_SERVER['SERVER_NAME'] ?? 'localhost');
+    $host = preg_replace('/[^a-z0-9.-]/i', '', (string)preg_replace('/^www\./', '', (string)($_SERVER['SERVER_NAME'] ?? 'localhost')));
+    if ($host === null || $host === '') {
+        $host = 'localhost';
+    }
 
-    return 'no-reply@' . preg_replace('/^www\./', '', $host);
+    return 'no-reply@' . $host;
 }
 
+/**
+ * Письмо о заявке. false — почта не настроена или mail() не смог отправить;
+ * исключений не бросает, заявка к этому моменту уже сохранена в data/leads.json.
+ */
 function send_lead_mail(array $lead): bool
 {
+    $to = lead_recipient();
+    if ($to === '') {
+        error_log('Mebels.krd: адрес получателя заявок пуст или неверен — письмо не отправлено.');
+
+        return false;
+    }
+
     $from = mail_from_address();
+    $name = '=?UTF-8?B?' . base64_encode(MAIL_FROM_NAME) . '?=';
 
     $service = (string)($lead['service'] ?? '');
     $comment = (string)($lead['comment'] ?? '');
+    $source  = (string)($lead['source'] ?? '');
 
     $body = "Новая заявка с сайта\n\n"
         . 'Имя: ' . ($lead['name'] ?? '—') . "\n"
         . 'Телефон: ' . ($lead['phone'] ?? '—') . "\n"
         . 'Услуга: ' . ($service !== '' ? $service : '—') . "\n"
-        . 'Комментарий: ' . ($comment !== '' ? $comment : '—') . "\n"
-        . 'Дата: ' . ($lead['created_at'] ?? date('Y-m-d H:i:s')) . "\n"
+        . 'Комментарий: ' . ($comment !== '' ? $comment : '—') . "\n";
+
+    if ($source !== '') {
+        $body .= 'Источник: ' . $source . "\n";
+    }
+
+    $body .= 'Дата: ' . ($lead['created_at'] ?? date('Y-m-d H:i:s')) . "\n"
         . 'IP: ' . ($lead['ip'] ?? '—') . "\n";
 
     $headers = [
         'MIME-Version: 1.0',
         'Content-Type: text/plain; charset=UTF-8',
         'Content-Transfer-Encoding: 8bit',
-        'From: ' . MAIL_FROM_NAME . ' <' . $from . '>',
+        'From: ' . $name . ' <' . $from . '>',
         'Reply-To: ' . $from,
         'X-Mailer: PHP/' . PHP_VERSION,
     ];
 
     $subject = '=?UTF-8?B?' . base64_encode('Заявка с сайта ' . SITE_NAME) . '?=';
 
-    return @mail(ADMIN_EMAIL, $subject, $body, implode("\r\n", $headers));
+    $sent = @mail($to, $subject, $body, implode("\r\n", $headers));
+
+    if (!$sent) {
+        error_log('Mebels.krd: mail() не отправил письмо о заявке ' . ($lead['id'] ?? '') . ' на ' . $to);
+    }
+
+    return $sent;
 }
 
-/* ---------- Настройки приложения (Telegram) ---------- */
+/* ---------- Настройки приложения (Telegram и почта) ---------- */
 
 /**
- * Токен бота и chat_id. Значения из data/settings.php (вкладка «Настройки»)
- * приоритетнее констант в этом файле; пустое значение в файле отключает канал.
+ * Каналы уведомлений. Значения из data/settings.php (вкладка «Настройки»)
+ * приоритетнее констант в этом файле; пустое значение в файле отключает канал
+ * (для почты пустой адрес означает «писать на ADMIN_EMAIL из config.php»).
  *
- * @return array{telegram_bot_token: string, telegram_chat_id: string}
+ * @return array{telegram_bot_token: string, telegram_chat_id: string, lead_email: string, mail_from: string}
  */
 function app_settings(): array
 {
@@ -349,6 +393,8 @@ function app_settings(): array
     $settings = [
         'telegram_bot_token' => trim((string)TELEGRAM_BOT_TOKEN),
         'telegram_chat_id'   => trim((string)TELEGRAM_CHAT_ID),
+        'lead_email'         => trim((string)ADMIN_EMAIL),
+        'mail_from'          => trim((string)MAIL_FROM),
     ];
 
     if (!is_file(SETTINGS_FILE)) {
