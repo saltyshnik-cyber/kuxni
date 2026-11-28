@@ -15,7 +15,7 @@ const DATA_DIR     = APP_ROOT . '/data';
 const UPLOADS_DIR  = APP_ROOT . '/uploads';
 const CONTENT_FILE = DATA_DIR . '/content.json';
 const LEADS_FILE   = DATA_DIR . '/leads.json';
-const SETTINGS_FILE = DATA_DIR . '/settings.json';
+const SETTINGS_FILE = DATA_DIR . '/settings.php';
 
 /** Telegram-уведомления: можно задать здесь или во вкладке «Настройки» админки (она приоритетнее). */
 const TELEGRAM_BOT_TOKEN = '';
