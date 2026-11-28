@@ -1,7 +1,12 @@
 <?php
 declare(strict_types=1);
 
+// Любой PHP-notice в ответе сломал бы JSON, поэтому ошибки только в лог.
+ini_set('display_errors', '0');
+
 require __DIR__ . '/../config.php';
+
+const SUCCESS_MESSAGE = 'Спасибо! Заявка принята, скоро свяжемся с вами';
 
 $isAjax = ($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'XMLHttpRequest'
     || str_contains($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json');
@@ -14,6 +19,7 @@ function respond(bool $ok, string $message, int $code = 200, bool $ajax = true, 
 
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
     header('X-Content-Type-Options: nosniff');
 
     echo json_encode(
@@ -28,12 +34,12 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 }
 
 if (!csrf_ok($_POST['csrf'] ?? null)) {
-    respond(false, 'Обновите страницу и отправьте форму заново.', 419, $isAjax);
+    respond(false, 'Страница устарела — обновите её и отправьте форму заново.', 419, $isAjax);
 }
 
 // Ловушка для ботов: скрытое поле должно остаться пустым.
 if (trim((string)($_POST['company'] ?? '')) !== '') {
-    respond(true, 'Заявка принята.', 200, $isAjax);
+    respond(true, SUCCESS_MESSAGE, 200, $isAjax);
 }
 
 $name    = trim((string)($_POST['name'] ?? ''));
@@ -75,12 +81,19 @@ $lead = [
     'created_at' => date('Y-m-d H:i:s'),
 ];
 
+// Сначала сохраняем: заявка не потеряется, даже если уведомления не дойдут.
 try {
     add_lead($lead);
 } catch (RuntimeException $exception) {
-    respond(false, 'Не удалось сохранить заявку. Напишите нам в WhatsApp.', 500, $isAjax);
+    error_log('Mebels.krd: не удалось записать заявку — ' . $exception->getMessage());
+    respond(false, 'Не удалось сохранить заявку. Позвоните нам или напишите в WhatsApp.', 500, $isAjax);
 }
 
-send_lead_mail($lead);
+$telegramSent = send_lead_telegram($lead);
+$mailSent     = send_lead_mail($lead);
 
-respond(true, 'Заявка отправлена — перезвоним в течение рабочего дня.', 200, $isAjax);
+if (!$telegramSent && !$mailSent) {
+    error_log('Mebels.krd: заявка ' . $lead['id'] . ' сохранена в leads.json, но уведомления не отправились.');
+}
+
+respond(true, SUCCESS_MESSAGE, 200, $isAjax);
