@@ -1,175 +1,68 @@
 (function () {
-  'use strict';
+  var ENDPOINT = '/send.php';
+  var SUCCESS_TEXT = 'Спасибо! Заявка принята, скоро свяжемся с вами';
+  var NETWORK_ERROR_TEXT = 'Не удалось отправить заявку. Проверьте интернет и попробуйте ещё раз.';
 
-  var TEXT = {
-    sending: 'Отправляем...',
-    success: 'Спасибо! Заявка принята, скоро свяжемся с вами',
-    again: 'Отправить ещё одну',
-    name: 'Укажите имя — хотя бы 2 символа.',
-    phone: 'Проверьте номер: нужно 10–15 цифр.',
-    badReply: 'Сервер ответил неожиданно. Позвоните нам: +7 (918) 089-22-54.',
-    network: 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.'
-  };
-
-  var CSS = [
-    'form.is-sent>*:not(.lead-success){display:none!important}',
-    '.lead-success{display:grid;gap:10px;justify-items:start;padding:26px 22px;border-radius:22px;background:#fff;border:1.5px solid #CF9A62;color:#101210}',
-    '.lead-success__icon{width:52px;height:52px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(135deg,#EDC593,#CF9A62);color:#1B1209}',
-    '.lead-success b{font-size:20px;line-height:1.3}',
-    '.lead-success p{font-size:14.5px;color:#5C574E}',
-    'button[aria-busy="true"]{opacity:.7;cursor:wait}'
-  ].join('');
-
-  function injectStyles() {
-    var style = document.createElement('style');
-    style.textContent = CSS;
-    document.head.appendChild(style);
+  function isLeadForm(form) {
+    return form.matches('form') && form.querySelector('[name="phone"], [type="tel"]');
   }
 
-  function countDigits(value) {
-    return value.replace(/\D+/g, '').length;
+  function getStatusElement(form) {
+    var status = form.querySelector('.lead-form__status');
+    if (status) return status;
+    status = document.createElement('div');
+    status.className = 'lead-form__status';
+    status.setAttribute('role', 'status');
+    status.style.cssText = 'margin-top:12px;font-size:15px;line-height:1.4;';
+    form.appendChild(status);
+    return status;
   }
 
-  function findNote(form) {
-    var note = form.querySelector('.form-note');
-    if (note) { return note; }
-    note = document.createElement('p');
-    note.className = 'form-note';
-    note.setAttribute('role', 'status');
-    note.setAttribute('aria-live', 'polite');
-    form.appendChild(note);
-    return note;
+  function showStatus(form, text, isError) {
+    var status = getStatusElement(form);
+    status.textContent = text;
+    status.style.color = isError ? '#c0392b' : '#2e7d32';
   }
 
-  function setNote(form, text, kind) {
-    var note = findNote(form);
-    note.textContent = text;
-    note.className = 'form-note' + (kind ? ' ' + kind : '');
-  }
-
-  function validate(form) {
-    var name = form.elements.name;
-    var phone = form.elements.phone;
-    if (!name || name.value.trim().length < 2) {
-      return { field: name, message: TEXT.name };
-    }
-    var digits = countDigits(phone.value);
-    if (digits < 10 || digits > 15) {
-      return { field: phone, message: TEXT.phone };
-    }
-    return null;
-  }
-
-  function buildData(form) {
-    var data = new FormData(form);
-    if (!data.get('csrf')) {
-      var meta = document.querySelector('meta[name="csrf-token"]');
-      if (meta) { data.set('csrf', meta.getAttribute('content') || ''); }
-    }
-    return data;
-  }
-
-  function setBusy(form, busy) {
-    var button = form.querySelector('button[type="submit"]');
-    form.dataset.busy = busy ? '1' : '';
-    if (!button) { return; }
+  function setBusy(button, busy) {
+    if (!button) return;
     if (busy) {
-      button.dataset.label = button.textContent;
-      button.textContent = TEXT.sending;
-    } else if (button.dataset.label) {
-      button.textContent = button.dataset.label;
+      button.dataset.originalText = button.textContent;
+      button.textContent = 'Отправляем...';
+    } else if (button.dataset.originalText) {
+      button.textContent = button.dataset.originalText;
     }
     button.disabled = busy;
-    button.setAttribute('aria-busy', busy ? 'true' : 'false');
   }
 
-  function showSuccess(form, message) {
-    form.reset();
-    setNote(form, '', '');
+  async function sendForm(form) {
+    var button = form.querySelector('[type="submit"], button:not([type])');
+    var data = new FormData(form);
+    if (!data.has('source')) data.append('source', form.id || form.getAttribute('name') || location.pathname);
 
-    var box = document.createElement('div');
-    box.className = 'lead-success';
-    box.setAttribute('role', 'status');
+    setBusy(button, true);
+    showStatus(form, '', false);
 
-    var icon = document.createElement('span');
-    icon.className = 'lead-success__icon';
-    icon.innerHTML = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5 10 17.5 19 7.5"/></svg>';
-
-    var title = document.createElement('b');
-    title.textContent = message || TEXT.success;
-
-    var again = document.createElement('button');
-    again.type = 'button';
-    again.className = 'btn btn-line';
-    again.textContent = TEXT.again;
-    again.addEventListener('click', function () {
-      box.remove();
-      form.classList.remove('is-sent');
-    });
-
-    box.appendChild(icon);
-    box.appendChild(title);
-    box.appendChild(again);
-    form.appendChild(box);
-    form.classList.add('is-sent');
-  }
-
-  function readReply(response) {
-    return response.text().then(function (raw) {
-      try {
-        return JSON.parse(raw);
-      } catch (error) {
-        return null;
+    try {
+      var response = await fetch(form.getAttribute('action') || ENDPOINT, { method: 'POST', body: data });
+      var result = await response.json();
+      if (!response.ok || !result.ok) {
+        showStatus(form, result.message || NETWORK_ERROR_TEXT, true);
+        return;
       }
-    });
-  }
-
-  function send(form) {
-    setBusy(form, true);
-    setNote(form, '', '');
-
-    fetch(form.getAttribute('action') || 'api/submit.php', {
-      method: 'POST',
-      body: buildData(form),
-      headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' },
-      credentials: 'same-origin'
-    })
-      .then(readReply)
-      .then(function (reply) {
-        if (!reply) {
-          setNote(form, TEXT.badReply, 'err');
-        } else if (reply.ok) {
-          showSuccess(form, TEXT.success);
-        } else {
-          setNote(form, reply.message || TEXT.badReply, 'err');
-        }
-      })
-      .catch(function () {
-        setNote(form, TEXT.network, 'err');
-      })
-      .then(function () {
-        setBusy(form, false);
-      });
-  }
-
-  function onSubmit(event) {
-    var form = event.target;
-    if (!(form instanceof HTMLFormElement) || !form.elements.phone) { return; }
-
-    // Перехватываем раньше любых старых обработчиков, чтобы заявка не ушла дважды.
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    if (form.dataset.busy === '1') { return; }
-
-    var problem = validate(form);
-    if (problem) {
-      setNote(form, problem.message, 'err');
-      if (problem.field) { problem.field.focus(); }
-      return;
+      form.reset();
+      showStatus(form, result.message || SUCCESS_TEXT, false);
+    } catch (error) {
+      showStatus(form, NETWORK_ERROR_TEXT, true);
+    } finally {
+      setBusy(button, false);
     }
-    send(form);
   }
 
-  injectStyles();
-  document.addEventListener('submit', onSubmit, true);
+  document.addEventListener('submit', function (event) {
+    var form = event.target;
+    if (!isLeadForm(form)) return;
+    event.preventDefault();
+    sendForm(form);
+  });
 })();
